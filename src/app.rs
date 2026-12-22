@@ -63,8 +63,9 @@ const DEMO: &str =
 /// `refresh_minutes`; only those are fetched.
 const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How long feeds, or background looks at channels, wait after YouTube
-/// asks tuitube to slow down (HTTP 429, or a bot check).
-const SLOW_DOWN: Duration = Duration::from_secs(60 * 60);
+/// asks tuitube to slow down (HTTP 429, or a bot check), and downloads from
+/// an image host that asks to (`images::Slowed`).
+pub const SLOW_DOWN: Duration = Duration::from_secs(60 * 60);
 /// Videos published longer ago than this, and not in Watch later or
 /// History, are forgotten at start.
 const KEEP_VIDEOS: i64 = 120 * 24 * 3600;
@@ -190,6 +191,8 @@ pub enum AppEvent {
         play: u64,
         result: Result<Vec<Segment>>,
     },
+    /// A video's thumbnail, fetched for Now Playing, is in the cache.
+    Thumbnail(VideoId),
     /// The Now Playing picture of the playback numbered `play`: a file.
     Cover {
         play: u64,
@@ -4720,6 +4723,7 @@ impl App {
                     Err(e) => self.on_play_failed(resolving, e),
                 }
             }
+            AppEvent::Thumbnail(id) => self.images.thumbnail_came(&id),
             AppEvent::Cover { play, path } => {
                 if let Some(playing) = self.playing.as_mut().filter(|p| p.player.play == play) {
                     playing.cover = Some(path);

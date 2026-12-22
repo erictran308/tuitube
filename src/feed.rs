@@ -67,6 +67,15 @@ fn builder() -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10))
+        // A connection the network dropped under (another Wi-Fi, a VPN going
+        // up, waking from sleep) can look open, and every request after
+        // would go on it and wait for its timeout. So an HTTP/2 one with a
+        // request waiting and nothing heard for a while is pinged, and
+        // closed if no answer comes. Not before the request would time out:
+        // with a slow network, the answer comes behind all that's on its
+        // way.
+        .http2_keep_alive_interval(Duration::from_secs(5))
+        .http2_keep_alive_timeout(Duration::from_secs(20))
         .https_only(true)
         .referer(false)
         .user_agent(concat!("tuitube/", env!("CARGO_PKG_VERSION")));

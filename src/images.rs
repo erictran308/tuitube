@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -28,7 +28,7 @@ use ratatui_image::{FontSize, Image, Resize};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::app::AppEvent;
+use crate::app::{AppEvent, SLOW_DOWN, now};
 use crate::ids::{ChannelId, VideoId, image_url_allowed};
 
 /// The biggest image downloaded. Thumbnails are 20–150 KB.
@@ -39,8 +39,98 @@ const MAX_BUILDING: usize = 4;
 const MAX_DOWNLOADS: usize = 6;
 /// Encoded images kept; the ones drawn longest ago go first.
 const MAX_READY: usize = 400;
-/// An image still building after this long counts as failed.
-const BUILD_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// A download that hasn't ended after this long, waiting for its turn
+/// included, is given up: `building` has only so many places, which the
+/// images in the cache need too.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(40);
+/// An image that failed for a passing reason ([`Failure::Passing`]) is
+/// asked for again after this long, then after twice as long each time, up
+/// to `RETRY_MOST`, while it's on screen.
+const RETRY_FIRST: Duration = Duration::from_secs(3);
+const RETRY_MOST: Duration = Duration::from_secs(60);
+/// How many times an image that failed is asked for again by itself, at
+/// most: its host may be gone for good. Past that, only a refresh does.
+const RETRY_TIMES: u32 = 10;
+/// An image whose download was cut off this many times ([`Failure::Cut`])
+/// isn't asked for again by itself.
+const MAX_CUTS: u32 = 3;
+/// Images that failed being asked for again at once: fewer than
+/// [`MAX_DOWNLOADS`], so those of a server that doesn't answer never hold up
+/// the rest.
+const MAX_RETRYING: usize = 3;
+
+/// Why an image didn't come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    /// No answer, or the server is in trouble: the network may have
+    /// dropped. Asked for again by itself while it's on screen,
+    /// [`RETRY_TIMES`] times at most.
+    Passing,
+    /// It began to come and was cut off, by the network or by the client's
+    /// timeout: asked for again too, but only [`MAX_CUTS`] times, since each
+    /// downloads it from the start.
+    Cut,
+    /// Its host asked to slow down, now or before ([`Slowed`]).
+    SlowDown,
+    /// It isn't there, or isn't a picture tuitube draws: asked for again
+    /// only by a refresh ([`Images::retry_failed`]).
+    Lasting,
+}
+
+/// An image that failed.
+#[derive(Default)]
+struct Failed {
+    /// How many waits it was given, each longer than the one before:
+    /// [`RETRY_TIMES`] at most.
+    waits: u32,
+    /// How many times it was cut off.
+    cuts: u32,
+    /// When it's asked for again; `None`: not until a refresh.
+    again: Option<Instant>,
+}
+
+impl Failed {
+    /// It isn't to be asked for now.
+    fn waits(&self) -> bool {
+        self.again.is_none_or(|at| Instant::now() < at)
+    }
+
+    /// How long it waits this time; `None` once it had all its waits.
+    fn next_wait(&mut self) -> Option<Duration> {
+        if self.waits >= RETRY_TIMES {
+            return None;
+        }
+        let wait = RETRY_FIRST.saturating_mul(2u32.saturating_pow(self.waits));
+        self.waits += 1;
+        Some(wait.min(RETRY_MOST))
+    }
+}
+
+/// Hosts that asked to slow down (HTTP 429), and until when nothing is
+/// downloaded from them, not even by a refresh. The downloads share it and
+/// look right before they ask, however long they waited for their turn;
+/// another host that leads there is one of them once it has. In the clock's
+/// seconds, as an `Instant` stops while a laptop sleeps.
+#[derive(Clone, Default)]
+struct Slowed(Arc<Mutex<HashMap<String, i64>>>);
+
+impl Slowed {
+    fn hosts(&self) -> MutexGuard<'_, HashMap<String, i64>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `host` asked to, and it isn't time yet.
+    fn has(&self, host: &str) -> bool {
+        let hosts = self.hosts();
+        hosts.get(host).is_some_and(|until| now() < *until)
+    }
+
+    fn add(&self, host: &str) {
+        let until = now() + SLOW_DOWN.as_secs() as i64;
+        self.hosts().insert(host.into(), until);
+    }
+}
 
 /// Which picture: a video's thumbnail or a channel's photo.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -60,7 +150,7 @@ pub struct Key {
 /// An image finished encoding (or failed) on a background thread.
 pub struct ImageEvent {
     key: Key,
-    result: Result<Encoded>,
+    result: Result<Encoded, Failure>,
 }
 
 impl std::fmt::Debug for ImageEvent {
@@ -565,8 +655,14 @@ pub struct Images {
     /// Encoded images, ready to draw.
     ready: HashMap<Key, Ready>,
     frame: u64,
-    building: HashMap<Key, Instant>,
-    failed: HashSet<Key>,
+    /// Images being fetched or encoded, each by one task, at one size at a
+    /// time (the next finds it in the cache), which takes it out with its
+    /// [`ImageEvent`] however it ends.
+    building: HashSet<Subject>,
+    /// Images that failed, at whatever size: another size is the same
+    /// download.
+    failed: HashMap<Subject, Failed>,
+    slowed: Slowed,
     /// Images the last frame showed, with the URLs to try, best first.
     wanted: Vec<(Key, Vec<String>)>,
     /// Pictures already at hand (the demo's), used instead of downloads.
@@ -623,8 +719,9 @@ impl Images {
             decoding: Arc::new(Semaphore::new(MAX_BUILDING)),
             ready: HashMap::new(),
             frame: 0,
-            building: HashMap::new(),
-            failed: HashSet::new(),
+            building: HashSet::new(),
+            failed: HashMap::new(),
+            slowed: Slowed::default(),
             wanted: Vec::new(),
             preloaded: HashMap::new(),
             offline: false,
@@ -747,7 +844,7 @@ impl Images {
     ) -> bool {
         let held = self.holding && self.paints_over();
         let Some(ready) = self.ready.get_mut(key) else {
-            if !self.failed.contains(key) {
+            if !self.failed.contains_key(&key.subject) {
                 *self.missing.get_or_insert(0) += 1;
             }
             self.wanted.push((key.clone(), urls.to_vec()));
@@ -810,8 +907,30 @@ impl Images {
         self.missing
     }
 
+    /// It failed, whether or not it's asked for again by itself.
     pub fn is_broken(&self, key: &Key) -> bool {
-        self.failed.contains(key)
+        self.failed.contains_key(&key.subject)
+    }
+
+    /// Notes that an image didn't come, and when to ask for it again.
+    fn fail(&mut self, subject: Subject, why: Failure) {
+        let failed = self.failed.entry(subject).or_default();
+        let wait = match why {
+            Failure::Passing => failed.next_wait(),
+            Failure::Cut => {
+                failed.cuts += 1;
+                if failed.cuts < MAX_CUTS {
+                    failed.next_wait()
+                } else {
+                    None
+                }
+            }
+            // Only looked at again: nothing is asked of its host until its
+            // time comes.
+            Failure::SlowDown => Some(RETRY_MOST),
+            Failure::Lasting => None,
+        };
+        failed.again = wait.map(|wait| Instant::now() + wait);
     }
 
     /// Starts downloads and encodes for what the last frame wanted, and
@@ -819,18 +938,19 @@ impl Images {
     pub fn fetch(&mut self) {
         self.frame += 1;
         self.keep_within_budget();
-        let failed = &mut self.failed;
-        self.building.retain(|key, started| {
-            let alive = started.elapsed() < BUILD_TIMEOUT;
-            if !alive {
-                failed.insert(key.clone());
-            }
-            alive
-        });
-        for (key, mut urls) in std::mem::take(&mut self.wanted) {
+        let building = self.building.iter();
+        let mut retrying = building.filter(|s| self.failed.contains_key(s)).count();
+        // Those that haven't failed first, then those due the longest, so
+        // each of these gets its turn.
+        let mut wanted = std::mem::take(&mut self.wanted);
+        wanted.sort_by_key(|(key, _)| self.failed.get(&key.subject).and_then(|f| f.again));
+        for (key, mut urls) in wanted {
+            let failed = self.failed.get(&key.subject);
+            let again = failed.is_some();
             if self.ready.contains_key(&key)
-                || self.building.contains_key(&key)
-                || self.failed.contains(&key)
+                || self.building.contains(&key.subject)
+                || failed.is_some_and(Failed::waits)
+                || again && retrying >= MAX_RETRYING
             {
                 continue;
             }
@@ -838,20 +958,21 @@ impl Images {
                 break;
             }
             if let Some(photo) = self.preloaded.get(&key.subject).cloned() {
-                self.building.insert(key.clone(), Instant::now());
+                self.building.insert(key.subject.clone());
                 self.spawn_preloaded(key, photo);
                 continue;
             }
             if self.offline {
-                self.failed.insert(key);
+                self.fail(key.subject, Failure::Lasting);
                 continue;
             }
             urls.retain(|url| image_url_allowed(url));
             if urls.is_empty() {
-                self.failed.insert(key);
+                self.fail(key.subject, Failure::Lasting);
                 continue;
             }
-            self.building.insert(key.clone(), Instant::now());
+            retrying += usize::from(again);
+            self.building.insert(key.subject.clone());
             self.spawn(key, urls);
         }
     }
@@ -870,7 +991,8 @@ impl Images {
                 contained(|| encode(&picker, &build_key, &photo, kitty))
             })
             .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("the image couldn't be drawn")));
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the image couldn't be drawn")))
+            .map_err(|_| Failure::Lasting);
             let _ = tx.send(AppEvent::Image(ImageEvent { key, result }));
         });
     }
@@ -880,6 +1002,7 @@ impl Images {
         let tx = self.tx.clone();
         let http = self.http.clone();
         let downloads = self.downloads.clone();
+        let slowed = self.slowed.clone();
         let cache = self
             .cache_dir
             .as_ref()
@@ -887,12 +1010,14 @@ impl Images {
         let kitty = self.next_kitty();
         let decoding = self.decoding.clone();
         tokio::spawn(async move {
-            let (data, from_cache) = match load(&http, &downloads, &urls, cache.as_deref()).await {
+            let cache_file = cache.as_deref();
+            let loaded = load(&http, &downloads, &slowed, &urls, cache_file, LOAD_TIMEOUT).await;
+            let (data, from_cache) = match loaded {
                 Ok(loaded) => loaded,
-                Err(e) => {
+                Err(why) => {
                     let _ = tx.send(AppEvent::Image(ImageEvent {
                         key,
-                        result: Err(e),
+                        result: Err(why),
                     }));
                     return;
                 }
@@ -908,6 +1033,10 @@ impl Images {
             })
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("the image couldn't be decoded")));
+            let result = result.map_err(|_| match from_cache {
+                true => Failure::Passing,
+                false => Failure::Lasting,
+            });
             // Only a picture that decoded is kept, and a kept one that no
             // longer does is thrown away, to be fetched again.
             if let Some(path) = &cache {
@@ -926,12 +1055,13 @@ impl Images {
     }
 
     pub fn on_built(&mut self, event: ImageEvent) {
-        self.building.remove(&event.key);
+        self.building.remove(&event.key.subject);
         match event.result {
-            Ok(image) => self.add_ready(event.key, image),
-            Err(_) => {
-                self.failed.insert(event.key);
+            Ok(image) => {
+                self.failed.remove(&event.key.subject);
+                self.add_ready(event.key, image);
             }
+            Err(why) => self.fail(event.key.subject, why),
         }
     }
 
@@ -1050,9 +1180,14 @@ impl Images {
         })
     }
 
-    /// Forgets failures, so a refresh tries those images again.
+    /// Forgets failures, so a refresh tries those images again at once.
     pub fn retry_failed(&mut self) {
         self.failed.clear();
+    }
+
+    /// Forgets that `id`'s thumbnail failed: it's in the cache now.
+    pub fn thumbnail_came(&mut self, id: &VideoId) {
+        self.failed.remove(&Subject::Thumbnail(id.clone()));
     }
 
     /// Makes the picture mpv shows in Now Playing for `id`, and says where
@@ -1071,10 +1206,13 @@ impl Images {
         }
         let cache = dir.join(cache_name(&Subject::Thumbnail(id.clone())));
         let path = dir.join(cover_name(id));
-        let (http, tx) = (self.http.clone(), self.tx.clone());
+        let (http, tx, id) = (self.http.clone(), self.tx.clone(), id.clone());
         let (downloads, decoding) = (self.downloads.clone(), self.decoding.clone());
+        let slowed = self.slowed.clone();
         tokio::spawn(async move {
-            let Ok((data, from_cache)) = load(&http, &downloads, &urls, Some(&cache)).await else {
+            let cache_file = Some(cache.as_path());
+            let loaded = load(&http, &downloads, &slowed, &urls, cache_file, LOAD_TIMEOUT).await;
+            let Ok((data, from_cache)) = loaded else {
                 return;
             };
             let Ok(_permit) = decoding.acquire_owned().await else {
@@ -1095,10 +1233,11 @@ impl Images {
                 }
                 _ => {}
             }
-            if let Ok(jpeg) = jpeg
-                && write_private(&path, &jpeg).await.is_ok()
-            {
-                let _ = tx.send(AppEvent::Cover { play, path });
+            if let Ok(jpeg) = jpeg {
+                let _ = tx.send(AppEvent::Thumbnail(id));
+                if write_private(&path, &jpeg).await.is_ok() {
+                    let _ = tx.send(AppEvent::Cover { play, path });
+                }
             }
         });
     }
@@ -1235,14 +1374,25 @@ fn tidy_cache(dir: &std::path::Path) {
 /// How long a cached channel photo is used before it's fetched again.
 const AVATAR_CACHE: Duration = Duration::from_secs(14 * 24 * 3600);
 
+/// The host `url` names, or nothing if it names none.
+fn host(url: &str) -> String {
+    let url = reqwest::Url::parse(url).ok();
+    let host = url.as_ref().and_then(reqwest::Url::host_str);
+    host.unwrap_or_default().to_string()
+}
+
 /// The image's bytes, and whether they came from the cache: from there if
-/// they're in it, else from the first of `urls` that has them.
+/// they're in it, else from the first of `urls` that gives them `within`
+/// that long.
 async fn load(
     http: &reqwest::Client,
     downloads: &Semaphore,
+    slowed: &Slowed,
     urls: &[String],
     cache: Option<&std::path::Path>,
-) -> Result<(Vec<u8>, bool)> {
+    within: Duration,
+) -> Result<(Vec<u8>, bool), Failure> {
+    let late = tokio::time::Instant::now() + within;
     if let Some(path) = cache
         && let Ok(meta) = tokio::fs::metadata(path).await
         && meta.len() as usize <= MAX_BYTES
@@ -1259,28 +1409,57 @@ async fn load(
             return Ok((data, true));
         }
     }
-    let _permit = downloads.acquire().await?;
-    let mut last = anyhow::anyhow!("no image URL");
+    let permit = tokio::time::timeout_at(late, downloads.acquire()).await;
+    let _permit = permit
+        .map_err(|_| Failure::Passing)?
+        .map_err(|_| Failure::Lasting)?;
+    let mut failure = Failure::Lasting;
     for url in urls {
-        match download(http, url).await {
+        let got = tokio::time::timeout_at(late, download(http, slowed, url)).await;
+        match got.unwrap_or(Err(Failure::Passing)) {
             Ok(data) => return Ok((data, false)),
             // A video too old for the big thumbnail answers 404 (with a
             // tiny gray picture): the next size is tried.
-            Err(e) => last = e,
+            Err(Failure::Lasting) => {}
+            // So it is after any other failure, which says when they're all
+            // asked for again if none comes: one cut off above all, as that
+            // cost its download.
+            Err(why) if failure != Failure::Cut => failure = why,
+            Err(_) => {}
+        }
+        if tokio::time::Instant::now() >= late {
+            break;
         }
     }
-    Err(last)
+    Err(failure)
 }
 
-async fn download(http: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
-    let mut response = http.get(url).send().await?;
-    if !response.status().is_success() {
-        bail!("HTTP {}", response.status().as_u16());
+/// The bytes at `url`, unless its host is `slowed`; one that asks to slow
+/// down is added there.
+async fn download(http: &reqwest::Client, slowed: &Slowed, url: &str) -> Result<Vec<u8>, Failure> {
+    let host = host(url);
+    if slowed.has(&host) {
+        return Err(Failure::SlowDown);
+    }
+    let request = http.get(url);
+    let mut response = request.send().await.map_err(|_| Failure::Passing)?;
+    let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        // Both where it was asked and where that led, if elsewhere.
+        slowed.add(&host);
+        slowed.add(response.url().host_str().unwrap_or_default());
+        return Err(Failure::SlowDown);
+    }
+    if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
+        return Err(Failure::Passing);
+    }
+    if !status.is_success() {
+        return Err(Failure::Lasting);
     }
     let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Cut)? {
         if data.len() + chunk.len() > MAX_BYTES {
-            bail!("the image is too big");
+            return Err(Failure::Lasting);
         }
         data.extend_from_slice(&chunk);
     }
@@ -1314,6 +1493,189 @@ mod tests {
             .write_to(&mut data, image::ImageFormat::Png)
             .unwrap();
         data.into_inner()
+    }
+
+    /// The address of a server on this computer that answers one request
+    /// with `answer` and closes.
+    async fn server(answer: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a.jpg", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut connection, _) = server.accept().await.unwrap();
+            let _ = connection.read(&mut [0; 4096]).await;
+            let _ = connection.write_all(answer.as_bytes()).await;
+        });
+        url
+    }
+
+    /// A client that goes to such a server: tuitube's own goes only to
+    /// https (making it sets the cryptography).
+    fn http() -> reqwest::Client {
+        let _ = crate::feed::client();
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    /// What downloading an image gives from a server that answers `answer`.
+    async fn downloaded(answer: &'static str) -> Result<Vec<u8>, Failure> {
+        download(&http(), &Slowed::default(), &server(answer).await).await
+    }
+
+    #[tokio::test]
+    async fn a_smaller_size_stands_in_for_one_that_does_not_come() {
+        const SLOW: &str = "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n";
+        const BUSY: &str = "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n";
+        const GONE: &str = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+        const CUT: &str = "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nabc";
+        const GOOD: &str = "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nabc";
+        let (http, downloads) = (http(), Semaphore::new(1));
+        for (answers, got) in [
+            ([GONE, GOOD], Ok((b"abc".to_vec(), false))),
+            ([BUSY, GOOD], Ok((b"abc".to_vec(), false))),
+            // None came, but one may: not failed for good.
+            ([BUSY, GONE], Err(Failure::Passing)),
+            // It cost a download, whatever the other did.
+            ([CUT, BUSY], Err(Failure::Cut)),
+            ([GONE, GONE], Err(Failure::Lasting)),
+            // The second is on the same host, which is left alone.
+            ([SLOW, GOOD], Err(Failure::SlowDown)),
+        ] {
+            let slowed = Slowed::default();
+            let urls = [server(answers[0]).await, server(answers[1]).await];
+            let loaded = load(&http, &downloads, &slowed, &urls, None, LOAD_TIMEOUT).await;
+            assert_eq!(loaded, got, "{answers:?}");
+            assert_eq!(slowed.has("127.0.0.1"), answers[0] == SLOW);
+        }
+
+        // Out of time on a server that never answers: what was cut off
+        // before still counts as that.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = (format!("http://{}/", silent.local_addr().unwrap()), silent);
+        let slowed = Slowed::default();
+        let within = Duration::from_millis(300);
+        for (first, got) in [(CUT, Failure::Cut), (GONE, Failure::Passing)] {
+            let urls = [server(first).await, silent.0.clone()];
+            let loaded = load(&http, &downloads, &slowed, &urls, None, within).await;
+            assert_eq!(loaded, Err(got), "{first}");
+        }
+        // Waiting for its turn counts too.
+        let _taken = downloads.acquire().await.unwrap();
+        let urls = [server(GOOD).await];
+        let loaded = load(&http, &downloads, &slowed, &urls, None, within).await;
+        assert_eq!(loaded, Err(Failure::Passing));
+    }
+
+    #[tokio::test]
+    async fn why_a_download_failed_says_whether_it_is_tried_again() {
+        let whole = downloaded("HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nabc").await;
+        assert_eq!(whole, Ok(b"abc".to_vec()));
+        for (answer, why) in [
+            // No answer, and an image that stops halfway.
+            ("", Failure::Passing),
+            (
+                "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nabc",
+                Failure::Cut,
+            ),
+            (
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n",
+                Failure::Passing,
+            ),
+            (
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n",
+                Failure::Lasting,
+            ),
+        ] {
+            assert_eq!(downloaded(answer).await, Err(why), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn an_image_the_network_dropped_is_asked_for_again_by_itself() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = Images::new(Picker::halfblocks(), tx, crate::feed::client(), None);
+        // Offline, one asked for fails for good: how the test sees it was.
+        images.offline = true;
+        let key = Key {
+            subject: Subject::Thumbnail(VideoId::parse("aaaaaaaaaaa").unwrap()),
+            cols: 4,
+            rows: 2,
+        };
+        let failed = |why| ImageEvent {
+            key: key.clone(),
+            result: Err(why),
+        };
+        let asked = |images: &mut Images| {
+            images.wanted.push((key.clone(), vec![]));
+            images.fetch();
+            images.failed[&key.subject].again.is_none()
+        };
+        images.on_built(failed(Failure::Passing));
+        assert!(images.is_broken(&key), "marked until it comes");
+        assert!(!asked(&mut images), "not at once");
+        images.failed.get_mut(&key.subject).unwrap().again = Some(Instant::now());
+        assert!(asked(&mut images), "but by itself, once it's time");
+
+        // One that isn't there isn't asked for again, until a refresh.
+        images.on_built(failed(Failure::Lasting));
+        assert!(images.failed[&key.subject].waits());
+        images.retry_failed();
+        assert!(!images.is_broken(&key));
+
+        let wait = |images: &mut Images, why| {
+            images.fail(key.subject.clone(), why);
+            let again = images.failed[&key.subject].again?;
+            Some(again.duration_since(Instant::now()).as_secs_f32().round() as u32)
+        };
+        // Looked at again while its host is left alone, it isn't failing.
+        assert_eq!(wait(&mut images, Failure::SlowDown), Some(60));
+        for seconds in [3, 6, 12, 24, 48, 60, 60, 60, 60, 60] {
+            assert_eq!(wait(&mut images, Failure::Passing), Some(seconds));
+        }
+        // Ten times is enough: its host may be gone for good.
+        assert_eq!(wait(&mut images, Failure::Passing), None);
+        assert!(images.is_broken(&key));
+
+        // One cut off costs its download each time: three times at most,
+        // the times there was no answer at all not counted, nor again at
+        // another size.
+        images.retry_failed();
+        assert_eq!(wait(&mut images, Failure::Passing), Some(3));
+        assert_eq!(wait(&mut images, Failure::Cut), Some(6));
+        assert_eq!(wait(&mut images, Failure::Cut), Some(12));
+        assert_eq!(wait(&mut images, Failure::Cut), None);
+        let wider = Key { cols: 9, ..key };
+        assert!(images.is_broken(&wider));
+        // Now Playing had it fetched: the card can have it too.
+        images.thumbnail_came(&VideoId::parse("aaaaaaaaaaa").unwrap());
+        assert!(!images.is_broken(&wider));
+    }
+
+    // Nothing is awaited here, so no task that `fetch` starts ever runs.
+    #[tokio::test]
+    async fn images_that_keep_failing_do_not_hold_up_the_rest() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = Images::new(Picker::halfblocks(), tx, crate::feed::client(), None);
+        let url = "https://i.ytimg.com/vi/aaaaaaaaaaa/hqdefault.jpg";
+        let card = |n: u8| Key {
+            subject: Subject::Thumbnail(VideoId::parse(&format!("aaaaaaaaaa{n}")).unwrap()),
+            cols: 4,
+            rows: 2,
+        };
+        for n in 0..8 {
+            images.fail(card(n).subject, Failure::Passing);
+            images.failed.get_mut(&card(n).subject).unwrap().again = Some(Instant::now());
+        }
+        // The second time at another size: they're still on their way.
+        for cols in [4, 9] {
+            for n in 0..10 {
+                let key = Key { cols, ..card(n) };
+                images.wanted.push((key, vec![url.into()]));
+            }
+            images.fetch();
+            let building = |n: &u8| images.building.contains(&card(*n).subject);
+            let started: Vec<u8> = (0..10).filter(building).collect();
+            assert_eq!(started, [0, 1, 2, 8, 9], "three again, and the new ones");
+        }
     }
 
     #[test]
@@ -1398,11 +1760,15 @@ mod tests {
         );
         let id = VideoId::parse("jNQXAC9IVRw").unwrap();
         images.cover(&id, vec![id.large_thumbnail_url(), id.thumbnail_url()], 7);
-        let event = tokio::time::timeout(Duration::from_secs(30), rx.recv())
-            .await
-            .expect("in time")
-            .expect("an answer");
-        let AppEvent::Cover { play, path } = event else {
+        let mut next = async || {
+            let event = tokio::time::timeout(Duration::from_secs(30), rx.recv());
+            event.await.expect("in time").expect("an answer")
+        };
+        let AppEvent::Thumbnail(came) = next().await else {
+            panic!("not the thumbnail");
+        };
+        assert_eq!(came, id);
+        let AppEvent::Cover { play, path } = next().await else {
             panic!("not a cover");
         };
         assert_eq!((play, path.clone()), (7, dir.join("p-jNQXAC9IVRw.jpg")));
