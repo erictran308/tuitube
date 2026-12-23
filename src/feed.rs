@@ -60,10 +60,26 @@ pub fn client_without_redirects() -> reqwest::Client {
         .expect("the TLS backend is built in")
 }
 
+/// rustls's ring, offering servers X25519 first. Since 0.23.49 rustls offers
+/// P-384 first, which YouTube's hosts and sponsor.ajay.app turn down
+/// (measured): the first connection to each would take one more round trip.
+fn crypto() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::ring::{self, kx_group};
+    // rustls calls it deprecated for having no post-quantum key exchange;
+    // the one that has it, aws-lc-rs, needs NASM to build on Windows
+    // (Cargo.toml).
+    #[allow(deprecated)]
+    let ring = ring::default_provider();
+    rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ..ring
+    }
+}
+
 fn builder() -> reqwest::ClientBuilder {
     // ring does the cryptography; the first client sets it for the process
     // (later calls find it set).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crypto().install_default();
     let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10))
@@ -368,6 +384,15 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn servers_are_offered_the_key_exchange_they_take_first() {
+        client();
+        let used = rustls::crypto::CryptoProvider::get_default().unwrap();
+        let offered: Vec<_> = used.kx_groups.iter().map(|g| g.name()).collect();
+        use rustls::NamedGroup::{X25519, secp256r1, secp384r1};
+        assert_eq!(offered, [X25519, secp256r1, secp384r1]);
+    }
 
     const CH: &str = "UC7EVSn5inapL20oPSwAwEUg";
 

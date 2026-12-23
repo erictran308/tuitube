@@ -21,6 +21,8 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Rect, Size};
 use ratatui::widgets::Widget;
 use ratatui_image::picker::cap_parser::Parser;
+#[cfg(unix)]
+use ratatui_image::picker::cap_parser::{QueryStdioOptions, Response};
 use ratatui_image::picker::{Capability, Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::protocol::kitty::Kitty;
@@ -537,14 +539,173 @@ impl ImageMode {
 /// Asks the terminal how it draws images, then applies `mode`. Call after
 /// the terminal is set up and before keys are read.
 pub fn picker(mode: ImageMode) -> Picker {
-    let detected = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
-    choose(detected, mode, |name| std::env::var(name).ok(), cell_size())
+    choose(ask(), mode, |name| std::env::var(name).ok(), cell_size())
 }
 
-/// Whether the terminal answered the image query at all: a terminal that
-/// doesn't draw images still reports its cell size or sixel support.
-fn answered(picker: &Picker) -> bool {
-    picker.protocol_type() != ProtocolType::Halfblocks || !picker.capabilities().is_empty()
+/// What asking the terminal how it draws images came to.
+struct Asked {
+    /// Draws as it answered, or else as its environment hints.
+    picker: Picker,
+    /// It answered at all: a terminal that doesn't draw images still
+    /// reports its cell size or what else it can do.
+    answered: bool,
+}
+
+/// Asks the terminal which image protocol it speaks and its cell size.
+/// Not with the picker's own `from_query_stdio`: since ratatui-image 12
+/// that throws the protocol answered away when the cell size isn't
+/// answered too, and what the environment hints when nothing is, for
+/// colored blocks, though `TIOCGWINSZ` may give the size. It also leaves
+/// the terminal raw when no answer comes.
+#[cfg(unix)]
+fn ask() -> Asked {
+    let blocks = Picker::halfblocks();
+    let answers = query(blocks.tmux_detected()).unwrap_or_default();
+    understood(blocks, &answers, cell_size())
+}
+
+/// Windows reports no cell size but in its answer, so there's nothing to
+/// add to what the picker makes of it. The console is put back as it was,
+/// which the picker doesn't do when no answer comes.
+#[cfg(not(unix))]
+fn ask() -> Asked {
+    use crossterm::terminal::{disable_raw_mode, is_raw_mode_enabled};
+    let was_raw = is_raw_mode_enabled().unwrap_or(true);
+    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    if !was_raw {
+        let _ = disable_raw_mode();
+    }
+    let answered = !picker.capabilities().is_empty();
+    Asked { picker, answered }
+}
+
+/// The picker for a terminal that gave `answers`: kitty's protocol before
+/// sixel, else what its environment hints (iTerm2's), at the cell size it
+/// answered, else `cell`. With neither size, `blocks`.
+#[cfg(unix)]
+fn understood(blocks: Picker, answers: &[Response], cell: Option<FontSize>) -> Asked {
+    let answered = !answers.is_empty();
+    let size = answers.iter().rev().find_map(|answer| match answer {
+        Response::CellSize(Some((w, h))) => Some(FontSize::new(*w, *h)),
+        _ => None,
+    });
+    let Some(font) = size.or(cell) else {
+        return Asked {
+            picker: blocks,
+            answered,
+        };
+    };
+    let mut picker = picker_of(font);
+    if answers.contains(&Response::Kitty) {
+        picker.set_protocol_type(ProtocolType::Kitty);
+    } else if answers.contains(&Response::Sixel) {
+        picker.set_protocol_type(ProtocolType::Sixel);
+    }
+    Asked { picker, answered }
+}
+
+/// How long the terminal has to answer, from the last it was heard: a slow
+/// link brings its answers one at a time.
+#[cfg(unix)]
+const ANSWER_WITHIN: Duration = Duration::from_secs(2);
+
+/// What the terminal answers to ratatui-image's query, up to the status
+/// report every terminal gives, asked for last; `None` if that doesn't come
+/// in time. The terminal is left raw or not, as it was.
+#[cfg(unix)]
+fn query(tmux: bool) -> Option<Vec<Response>> {
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode, is_raw_mode_enabled};
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+    let mut options = QueryStdioOptions::default();
+    // As the picker's own query: WezTerm and Konsole say they speak kitty's
+    // protocol, but don't draw its placeholders; WezTerm's iTerm2 images are
+    // better than its sixel, and Konsole's sixel is buggy.
+    let set = |name| std::env::var(name).is_ok_and(|v| !v.is_empty());
+    if set("WEZTERM_EXECUTABLE") || set("KONSOLE_VERSION") {
+        options.blacklist_protocols = vec![ProtocolType::Kitty, ProtocolType::Sixel];
+    }
+    let was_raw = is_raw_mode_enabled().ok()?;
+    if !was_raw {
+        enable_raw_mode().ok()?;
+    }
+    let mut out = std::io::stdout();
+    let answers = out
+        .write_all(Parser::query(tmux, options).as_bytes())
+        .and_then(|()| out.flush())
+        .ok()
+        .and_then(|()| read_answers());
+    if !was_raw {
+        let _ = disable_raw_mode();
+    }
+    answers
+}
+
+/// Reads the terminal's answers from stdin, past std's buffer and a byte at
+/// a time, so what's typed after them is left for the keys read later.
+#[cfg(unix)]
+fn read_answers() -> Option<Vec<Response>> {
+    let mut deadline = Instant::now() + ANSWER_WITHIN;
+    let mut parser = Parser::new();
+    let mut answers = Vec::new();
+    let again = || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let mut wait = libc::timeval {
+            tv_sec: left.as_secs() as libc::time_t,
+            tv_usec: left.subsec_micros() as libc::suseconds_t,
+        };
+        // Not `poll`: macOS's can't wait on /dev/tty (`tuitube </dev/tty`)
+        // and says so at once, and the read after it would wait for good.
+        // SAFETY: a zeroed fd_set is an empty one, stdin's number (0) fits
+        // in it, and `select` only reads and writes the two given.
+        let ready = unsafe {
+            let mut stdin: libc::fd_set = std::mem::zeroed();
+            libc::FD_SET(libc::STDIN_FILENO, &mut stdin);
+            libc::select(
+                libc::STDIN_FILENO + 1,
+                &mut stdin,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut wait,
+            )
+        };
+        match ready {
+            0 => return None,
+            n if n < 0 && again() => continue,
+            n if n < 0 => return None,
+            _ => {}
+        }
+        let mut byte = 0u8;
+        // SAFETY: at most one byte is written, to `byte`.
+        let read = unsafe { libc::read(libc::STDIN_FILENO, (&raw mut byte).cast(), 1) };
+        if read < 0 && again() {
+            continue;
+        }
+        if read <= 0 {
+            return None;
+        }
+        deadline = Instant::now() + ANSWER_WITHIN;
+        for answer in parser.push(char::from(byte)) {
+            if answer == Response::Status {
+                return Some(answers);
+            }
+            answers.push(answer);
+        }
+    }
+}
+
+/// A picker for cells of `font`, drawing as the environment hints.
+fn picker_of(font: FontSize) -> Picker {
+    // Deprecated in favor of `from_query_stdio`, which won't do (`ask`);
+    // it's the only other way to give a picker the cell size.
+    #[allow(deprecated)]
+    Picker::from_fontsize(font)
 }
 
 /// The picker to use. A terminal that didn't answer the query, but says
@@ -552,21 +713,20 @@ fn answered(picker: &Picker) -> bool {
 /// both draw it, and an answer can go missing (a slow start, something
 /// between tuitube and the terminal). A terminal that answered is believed.
 fn choose(
-    detected: Picker,
+    asked: Asked,
     mode: ImageMode,
     env: impl Fn(&str) -> Option<String>,
     cell: Option<FontSize>,
 ) -> Picker {
-    let font = if answered(&detected) {
-        detected.font_size()
+    let Asked { picker, answered } = asked;
+    let known = answered || picker.protocol_type() != ProtocolType::Halfblocks;
+    let font = if known {
+        picker.font_size()
     } else {
-        cell.unwrap_or(detected.font_size())
+        cell.unwrap_or(picker.font_size())
     };
     let forced = |protocol| {
-        // Deprecated in favor of asking the terminal, which is what failed
-        // here; it's the only way to give a picker the cell size.
-        #[allow(deprecated)]
-        let mut picker = Picker::from_fontsize(font);
+        let mut picker = picker_of(font);
         picker.set_protocol_type(protocol);
         picker
     };
@@ -575,9 +735,9 @@ fn choose(
         ImageMode::Sixel => forced(ProtocolType::Sixel),
         ImageMode::Iterm2 => forced(ProtocolType::Iterm2),
         ImageMode::Blocks => forced(ProtocolType::Halfblocks),
-        ImageMode::Auto if answered(&detected) || detected.tmux_detected() => detected,
+        ImageMode::Auto if known || picker.tmux_detected() => picker,
         ImageMode::Auto if kitty_terminal(&env) && cell.is_some() => forced(ProtocolType::Kitty),
-        ImageMode::Auto => detected,
+        ImageMode::Auto => picker,
     }
 }
 
@@ -611,13 +771,16 @@ pub fn cell_size() -> Option<FontSize> {
 /// What `tuitube --check` says about images: what the terminal answered,
 /// and what's used.
 pub fn check(mode: ImageMode) -> String {
-    let detected = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
-    let answer = if answered(&detected) {
-        format!("the terminal answered {}", name(detected.protocol_type()))
+    let asked = ask();
+    let answer = if asked.answered {
+        format!(
+            "the terminal answered {}",
+            name(asked.picker.protocol_type())
+        )
     } else {
         "no answer from the terminal".into()
     };
-    let used = choose(detected, mode, |name| std::env::var(name).ok(), cell_size());
+    let used = choose(asked, mode, |name| std::env::var(name).ok(), cell_size());
     let font = used.font_size();
     let mut out = format!(
         "{}; {answer}; cells {}×{} px",
@@ -628,7 +791,7 @@ pub fn check(mode: ImageMode) -> String {
     if used.protocol_type() == ProtocolType::Halfblocks {
         out.push_str(
             "\n             (thumbnails are coarse and channel photos aren't shown; \
-             if your terminal draws images, set images = \"kitty\" in settings.toml)",
+             if your terminal draws images, set images to \"kitty\", \"sixel\" or \"iterm2\" in settings.toml)",
         );
     }
     out
@@ -1323,7 +1486,10 @@ fn protocol(
     let compress = picker
         .capabilities()
         .contains(&Capability::KittyCompression);
-    let image = Kitty::new(image, size, id, picker.tmux_detected(), compress)?;
+    // Sent through the terminal, not as shared memory (the last `false`):
+    // a picture dropped before it's sent would leave its memory behind, and
+    // over ssh the terminal has no way to it.
+    let image = Kitty::new(image, size, id, picker.tmux_detected(), compress, false)?;
     let kitty = KittyImage {
         id,
         bytes,
@@ -1892,26 +2058,62 @@ mod tests {
         }
     }
 
+    /// A terminal that answered nothing, and whose environment hints nothing.
+    fn silent() -> Asked {
+        Asked {
+            picker: Picker::halfblocks(),
+            answered: false,
+        }
+    }
+
+    /// ratatui-image 12's own query drops the protocol then, for blocks.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_that_answers_no_cell_size_still_gets_the_protocol_it_answered() {
+        let cell = Some(FontSize::new(13, 30));
+        let understood = |answers: &[Response], cell| {
+            let asked = understood(Picker::halfblocks(), answers, cell);
+            assert!(asked.answered);
+            choose(asked, ImageMode::Auto, env(&[]), cell)
+        };
+        let of = |picker: Picker| {
+            let font = picker.font_size();
+            (picker.protocol_type(), font.width, font.height)
+        };
+        let sixel = [Response::Sixel, Response::CellSize(None)];
+        assert_eq!(of(understood(&sixel, cell)), (ProtocolType::Sixel, 13, 30));
+        // Kitty's comes first, and a size answered wins.
+        let both = [
+            Response::Kitty,
+            Response::Sixel,
+            Response::CellSize(Some((8, 16))),
+        ];
+        assert_eq!(of(understood(&both, cell)), (ProtocolType::Kitty, 8, 16));
+        // No size to lay images out by: blocks.
+        let none = understood(&sixel, None);
+        assert_eq!(none.protocol_type(), ProtocolType::Halfblocks);
+    }
+
     #[test]
     fn ghostty_gets_kitty_images_even_when_its_answer_went_missing() {
         let cell = Some(FontSize::new(13, 30));
         let ghostty = env(&[("TERM_PROGRAM", "ghostty"), ("TERM", "xterm-256color")]);
-        let picker = choose(Picker::halfblocks(), ImageMode::Auto, ghostty, cell);
+        let picker = choose(silent(), ImageMode::Auto, ghostty, cell);
         assert_eq!(picker.protocol_type(), ProtocolType::Kitty);
         let font = picker.font_size();
         assert_eq!((font.width, font.height), (13, 30));
 
         // Not a kitty terminal, or no cell size to lay images out by: blocks.
         let plain = env(&[("TERM_PROGRAM", "Apple_Terminal")]);
-        let picker = choose(Picker::halfblocks(), ImageMode::Auto, plain, cell);
+        let picker = choose(silent(), ImageMode::Auto, plain, cell);
         assert_eq!(picker.protocol_type(), ProtocolType::Halfblocks);
         let ghostty = env(&[("TERM_PROGRAM", "ghostty")]);
-        let picker = choose(Picker::halfblocks(), ImageMode::Auto, ghostty, None);
+        let picker = choose(silent(), ImageMode::Auto, ghostty, None);
         assert_eq!(picker.protocol_type(), ProtocolType::Halfblocks);
 
         // The settings win.
         let plain = env(&[]);
-        let picker = choose(Picker::halfblocks(), ImageMode::Sixel, plain, cell);
+        let picker = choose(silent(), ImageMode::Sixel, plain, cell);
         assert_eq!(picker.protocol_type(), ProtocolType::Sixel);
         assert_eq!(ImageMode::parse(" Kitty "), Some(ImageMode::Kitty));
         assert_eq!(ImageMode::parse("nope"), None);
@@ -2092,7 +2294,7 @@ mod tests {
     fn the_numbers_are_ratatui_images() {
         let rows = DIACRITICS.len() as u16;
         let picture = DynamicImage::new_rgba8(1, 1);
-        let image = Kitty::new(picture, Size::new(1, rows), 1, false, false).unwrap();
+        let image = Kitty::new(picture, Size::new(1, rows), 1, false, false, false).unwrap();
         let area = Rect::new(0, 0, 1, rows);
         let mut screen = Buffer::empty(area);
         Image::new(&Protocol::Kitty(image)).render(area, &mut screen);

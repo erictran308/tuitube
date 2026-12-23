@@ -550,14 +550,13 @@ mod imp {
             .unwrap();
             let status: String = player.get_property("PlaybackStatus").await.unwrap();
             assert_eq!(status, "Playing");
-            let shown: std::collections::HashMap<String, zbus::zvariant::OwnedValue> =
+            let shown: std::collections::HashMap<String, zbus::OwnedVariant> =
                 player.get_property("Metadata").await.unwrap();
             let title: String = shown["xesam:title"].clone().try_into().unwrap();
             assert_eq!(title, "A title");
 
             let _: () = player.call("Next", &()).await.unwrap();
-            let id = zbus::zvariant::ObjectPath::try_from("/io/github/erictran308/tuitube/play/7")
-                .unwrap();
+            let id = zbus::ObjectPath::try_from("/io/github/erictran308/tuitube/play/7").unwrap();
             let _: () = player
                 .call("SetPosition", &(id, 42_000_000_i64))
                 .await
