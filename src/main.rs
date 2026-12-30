@@ -11,6 +11,7 @@ mod ids;
 mod images;
 mod links;
 mod mpris;
+mod mpv_options;
 mod output;
 mod pepper;
 mod player;
@@ -87,11 +88,20 @@ async fn run() -> Result<()> {
     let (settings, unknown_settings) = settings::Settings::load_checked(&settings_path)?;
     let mut store = store::Store::open(&config.data_dir.join("tuitube.db"))?;
 
+    let ignored = (!unknown_settings.is_empty()).then(|| {
+        format!(
+            "settings.toml: tuitube doesn't know {}, so it's ignored",
+            unknown_settings.join(", ")
+        )
+    });
     if let Some(path) = import {
+        if let Some(ignored) = &ignored {
+            print(&format!("{ignored}\n"))?;
+        }
         return import_takeout(&mut store, &path, settings.history);
     }
     if check {
-        return print_check(&config, &settings).await;
+        return print_check(&config, &settings, ignored).await;
     }
 
     let mut tools = tools::Tools::find(
@@ -139,11 +149,8 @@ async fn run() -> Result<()> {
         tx,
         images,
     );
-    if !unknown_settings.is_empty() {
-        app.error(format!(
-            "settings.toml: tuitube doesn't know {}, so it's ignored",
-            unknown_settings.join(", ")
-        ));
+    if let Some(ignored) = ignored {
+        app.error(ignored);
     }
     app.mpris = mpris;
     app.pepper = pepper::port();
@@ -168,7 +175,15 @@ async fn run() -> Result<()> {
 }
 
 /// `tuitube --check`: what tuitube found, to see why something is missing.
-async fn print_check(config: &config::Config, settings: &settings::Settings) -> Result<()> {
+/// `ignored` is what in settings.toml it doesn't know, in words.
+async fn print_check(
+    config: &config::Config,
+    settings: &settings::Settings,
+    ignored: Option<String>,
+) -> Result<()> {
+    if let Some(ignored) = ignored {
+        print(&format!("{ignored}\n\n"))?;
+    }
     let mut tools = tools::Tools::find(
         settings.yt_dlp.as_deref(),
         settings.mpv.as_deref(),
@@ -187,6 +202,14 @@ async fn print_check(config: &config::Config, settings: &settings::Settings) -> 
             mpv = format!("{mpv}\n             runs as {}", found(&tools.mpv));
         }
         None => {}
+    }
+    let options = settings.mpv_options();
+    if !options.is_empty() {
+        let options: Vec<String> = options.iter().map(|(n, v)| format!("{n}={v}")).collect();
+        mpv = format!(
+            "{mpv}\n             with your own options: {}",
+            options.join(" ")
+        );
     }
     // yt-dlp's version, and whether it's old enough to update.
     let mut yt = found(&tools.yt_dlp);

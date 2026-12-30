@@ -146,7 +146,7 @@ pub(super) fn draw_picture(
             .is_some_and(|r| r.video.id == video.id)
     {
         Some((app.icons.loading, "Loading…", theme::WAITING, true))
-    } else if inline && !started {
+    } else if playing.is_some_and(Playing::buffering) {
         Some((app.icons.loading, "Buffering…", theme::WAITING, true))
     } else if app.failed.contains_key(&video.id) {
         Some((app.icons.failed, "Can't play", c.red, false))

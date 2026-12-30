@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::icons::IconMode;
@@ -13,7 +13,7 @@ use crate::images::ImageMode;
 use crate::links::{self, Link};
 use crate::video::{self, Video};
 use crate::ytdlp::AudioQuality;
-use crate::{config, sponsorblock, theme};
+use crate::{config, mpv_options, sponsorblock, theme};
 
 /// Entries of `blocked_channels` and of `blocked_words` read, at most.
 const MAX_BLOCKED: usize = 1000;
@@ -203,6 +203,9 @@ pub struct Settings {
     /// Where pepper-play (Pepper's player) is, if not where Pepper says
     /// (`PEPPER_PLAY`).
     pub pepper_play: Option<PathBuf>,
+    /// `[mpv_options]`: options of mpv's own for its window, as the file has
+    /// them ([`Settings::mpv_options`] reads them).
+    pub mpv_options: toml::Table,
 }
 
 impl Default for Settings {
@@ -245,6 +248,7 @@ impl Default for Settings {
             mpv: None,
             deno: None,
             pepper_play: None,
+            mpv_options: toml::Table::new(),
         }
     }
 }
@@ -272,6 +276,7 @@ impl Settings {
         let shown = config::shown(path);
         let table: toml::Table =
             toml::from_str(&text).with_context(|| format!("{shown} is invalid"))?;
+        none_misplaced(&table).with_context(|| format!("{shown} is invalid"))?;
         let mut unknown: Vec<String> = table
             .keys()
             .filter(|key| !KNOWN.contains(&key.as_str()) && !RETIRED.contains(&key.as_str()))
@@ -293,7 +298,14 @@ impl Settings {
                 ));
             }
         }
+        unknown.extend(mpv_options::read(&settings.mpv_options).1);
         Ok((settings, unknown))
+    }
+
+    /// The options of mpv's own to set for its window: the ones tuitube lets
+    /// you set, with a value that fits.
+    pub fn mpv_options(&self) -> Vec<mpv_options::Set> {
+        mpv_options::read(&self.mpv_options).0
     }
 
     /// The card width as used: wide enough for a title, whatever the file
@@ -420,18 +432,53 @@ impl Settings {
     /// no longer reads is left alone. Returns the settings the file now holds.
     pub fn save_one(path: &Path, key: &str, value: toml::Value) -> Result<Self> {
         let shown = config::shown(path);
+        let mut was = String::new();
         let mut table: toml::Table = match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text)
-                .with_context(|| format!("{shown} is invalid, so it wasn't changed"))?,
+            Ok(text) => {
+                was = text;
+                toml::from_str(&was)
+                    .map_err(|e| in_short(&was, &e))
+                    .with_context(|| format!("{shown} is invalid, so it wasn't changed"))?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
             Err(e) => return Err(e).with_context(|| format!("cannot read {shown}")),
         };
+        none_misplaced(&table)
+            .with_context(|| format!("{shown} is invalid, so it wasn't changed"))?;
         table.insert(key.to_string(), value);
         let text = toml::to_string(&table)?;
-        let settings: Self = toml::from_str(&text)?;
+        let settings: Self = toml::from_str(&text)
+            // Said of the file as it is, whose lines you can look up.
+            .map_err(|e| match toml::from_str::<Self>(&was) {
+                Err(e) => in_short(&was, &e),
+                Ok(_) => in_short(&text, &e),
+            })
+            .with_context(|| format!("{shown} is invalid, so it wasn't changed"))?;
         write_private(path, &text).with_context(|| format!("cannot write {shown}"))?;
         Ok(settings)
     }
+}
+
+/// What's wrong in `text`, for the one line of the status bar: the line's
+/// number and the reason, without the line itself, which toml quotes first.
+/// A long value in the reason is cut, not what should be there instead
+/// (`invalid type: string "a, b, c…, expected a sequence`).
+fn in_short(text: &str, e: &toml::de::Error) -> anyhow::Error {
+    let why = e.message();
+    let why = match why.rfind(", expected") {
+        Some(i) if why.chars().count() > 100 => format!(
+            "{}…{}",
+            video::one_line(&why[..i], 40),
+            video::one_line(&why[i..], 60)
+        ),
+        _ => video::one_line(why, 100),
+    };
+    let Some(span) = e.span() else {
+        return anyhow!(why);
+    };
+    let before = text.bytes().take(span.start);
+    let line = before.filter(|b| *b == b'\n').count() + 1;
+    anyhow!("line {line}: {why}")
 }
 
 /// Writes `text` to `path` readable only by the user, and all at once: a new
@@ -454,7 +501,7 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// The settings tuitube reads.
-const KNOWN: [&str; 37] = [
+const KNOWN: [&str; 38] = [
     "theme",
     "animations",
     "max_height",
@@ -492,7 +539,39 @@ const KNOWN: [&str; 37] = [
     "mpv",
     "deno",
     "pepper_play",
+    "mpv_options",
 ];
+
+/// Refuses a file with one of tuitube's settings under a `[header]`
+/// (`[mpv_options]`, or that mistyped), as one it can't read: TOML puts every
+/// line after a header in its table, so a `history = false` added at the end
+/// of the file would do nothing, and what you watch would be kept.
+fn none_misplaced(table: &toml::Table) -> Result<()> {
+    for (header, value) in table {
+        if let Some(key) = setting_in(value) {
+            let header = video::one_line(header, 40);
+            bail!("{key} is under [{header}]: move it above that line");
+        }
+    }
+    Ok(())
+}
+
+/// One of tuitube's settings in a table, or in the tables in it
+/// (`[mpv_options.window]`, `[[mpv_options]]`).
+fn setting_in(value: &toml::Value) -> Option<&str> {
+    match value {
+        toml::Value::Table(table) => {
+            table
+                .iter()
+                .find_map(|(key, value)| match KNOWN.contains(&key.as_str()) {
+                    true => Some(key.as_str()),
+                    false => setting_in(value),
+                })
+        }
+        toml::Value::Array(values) => values.iter().find_map(setting_in),
+        _ => None,
+    }
+}
 
 /// Settings earlier versions wrote, skipped without a warning.
 const RETIRED: [&str; 1] = ["refresh_hours"];
@@ -741,6 +820,76 @@ mod tests {
         std::fs::write(&file, "history = \"no\"").unwrap();
         assert!(Settings::save_one(&file, "theme", "latte".into()).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "history = \"no\"");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// By its line in the file as it is, and short, however long that line.
+    #[test]
+    fn why_a_setting_wasnt_saved_fits_the_status_bar() {
+        let dir = std::env::temp_dir().join(format!("tuitube-why-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = path(&dir);
+        let list = "\"spoilers\", ".repeat(20);
+        let words = "spoilers, ".repeat(20);
+        for (text, line, reason) in [
+            (
+                format!("theme = \"nord\"\nblocked_words = [{list} \"a\" \"b\"]\n"),
+                "line 2: ",
+                "comma",
+            ),
+            (
+                format!("volume = 5\nblocked_words = \"{words}\"\n"),
+                "line 2: ",
+                "expected a sequence",
+            ),
+            (
+                "volume = 5\n\n\nhistory = \"no\"\n".into(),
+                "line 4: ",
+                "expected a boolean",
+            ),
+        ] {
+            std::fs::write(&file, &text).unwrap();
+            let error = Settings::save_one(&file, "autoplay", false.into()).unwrap_err();
+            let why = error.root_cause().to_string();
+            assert!(why.starts_with(line) && why.contains(reason), "{why}");
+            assert!(why.chars().count() < 120 && !why.contains('\n'), "{why}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mpv_options_are_kept_when_a_setting_is_saved() {
+        let dir = std::env::temp_dir().join(format!("tuitube-mpv-options-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = path(&dir);
+        std::fs::write(
+            &file,
+            "mpv = \"/opt/x/mpv\"\n\n[mpv_options]\nautofit = \"50%\"\nscript = \"/x.lua\"\n",
+        )
+        .unwrap();
+        // One before the table's name in the alphabet, one after.
+        Settings::save_one(&file, "autoplay", false.into()).unwrap();
+        Settings::save_one(&file, "theme", "latte".into()).unwrap();
+        let (settings, unknown) = Settings::load_checked(&file).unwrap();
+        assert!(!settings.autoplay && settings.theme == "latte");
+        assert_eq!(settings.mpv.as_deref(), Some(Path::new("/opt/x/mpv")));
+        assert_eq!(settings.mpv_options(), [("autofit", "50%".to_string())]);
+        assert_eq!(unknown, ["the mpv option “script”"]);
+        // One of tuitube's own under the header would do nothing: the file is
+        // refused, and left as it is.
+        let text = "[mpv_options]\nontop = true\nhistory = false\n";
+        std::fs::write(&file, text).unwrap();
+        let error = format!("{:#}", Settings::load_checked(&file).unwrap_err());
+        assert!(error.contains("history is under [mpv_options]"), "{error}");
+        assert!(Settings::save_one(&file, "theme", "latte".into()).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        // The same with the header mistyped.
+        for header in ["[mpv-options]", "[[mpv-options]]", "[mpv-options.window]"] {
+            std::fs::write(&file, format!("{header}\nontop = true\nhistory = false\n")).unwrap();
+            let error = format!("{:#}", Settings::load_checked(&file).unwrap_err());
+            assert!(error.contains("history is under [mpv-options]"), "{error}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

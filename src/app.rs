@@ -715,6 +715,14 @@ impl Playing {
         self.started
     }
 
+    /// Its picture is still to come: the player is opening its streams. Only
+    /// where the player says when it starts (not mpv on Windows, nor the
+    /// demo's).
+    pub fn buffering(&self) -> bool {
+        let says = self.pepper.is_some() || (self.player.has_mpv() && self.controllable());
+        says && !self.audio_only && !self.started
+    }
+
     /// SponsorBlock's segments of it that are skipped, for the seek bar.
     pub fn segments(&self) -> impl Iterator<Item = &Segment> {
         self.skipper.segments(self.duration)
@@ -919,6 +927,9 @@ pub struct App {
     /// The volume changed since it was last saved: it's saved on the next
     /// tick, so a key held down writes settings.toml once.
     volume_unsaved: bool,
+    /// Why the setting the key pressed changed wasn't saved: said with what
+    /// it changed, which would otherwise be said over it.
+    save_failed: Option<String>,
     /// yt-dlp's version, once asked for (after something it did failed).
     yt_dlp_version: Option<String>,
     version_asked: bool,
@@ -1084,6 +1095,7 @@ impl App {
             muted: false,
             visualizer_failed: false,
             volume_unsaved: false,
+            save_failed: None,
             yt_dlp_version: None,
             version_asked: false,
             last_unsubscribed: None,
@@ -1271,17 +1283,21 @@ impl App {
     // Messages.
 
     pub fn info(&mut self, text: impl Into<String>) {
-        self.status = Some(Status {
-            text: text.into(),
-            error: false,
-            at: Instant::now(),
-        });
+        self.say(text.into(), false);
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
+        self.say(text.into(), true);
+    }
+
+    fn say(&mut self, text: String, error: bool) {
+        let failed = self.save_failed.take();
         self.status = Some(Status {
-            text: text.into(),
-            error: true,
+            error: error || failed.is_some(),
+            text: match failed {
+                Some(failed) => format!("{failed} · {text}"),
+                None => text,
+            },
             at: Instant::now(),
         });
     }
@@ -2811,6 +2827,7 @@ impl App {
             .filter(|_| !audio_only)
             .cloned();
         let title = self.title(&video).to_string();
+        let options = self.settings.mpv_options();
         let start = Start {
             mpv: &program,
             tools: &self.tools,
@@ -2832,6 +2849,7 @@ impl App {
                 && !video.channel.is_empty())
             .then_some(video.channel.as_str()),
             now_playing: self.settings.now_playing,
+            options: &options,
             pepper: inline
                 .as_ref()
                 .map(|(_, port, token)| Pepper { port, token }),
@@ -3008,6 +3026,9 @@ impl App {
                 }
             }
             PlayerEventKind::Restarted => {
+                if !playing.started && !playing.audio_only && playing.pepper.is_none() {
+                    playing.player.open_window();
+                }
                 playing.started = true;
                 self.retried = None;
                 playing.give_cover();
@@ -3671,9 +3692,7 @@ impl App {
         if let OutputWatch::Failed(why) = &self.output_watch
             && self.settings.pause_on_unplug
         {
-            let said = format!(
-                "Saved, but what plays won't pause when the headphones are unplugged: {why}"
-            );
+            let said = format!("What plays won't pause when the headphones are unplugged: {why}");
             return self.error(said);
         }
         self.info(
@@ -4280,6 +4299,8 @@ impl App {
     fn save_volume(&mut self) {
         if std::mem::take(&mut self.volume_unsaved) {
             self.save_setting("volume", i64::from(self.settings.volume()).into());
+            // On a tick, or quitting: what's said later isn't about it.
+            self.save_failed = None;
         }
     }
 
@@ -4573,7 +4594,14 @@ impl App {
                     self.apply_now_playing();
                 }
             }
-            Err(e) => self.error(format!("{e:#}")),
+            Err(e) => {
+                // The cause alone, not the file's long path: the status bar
+                // cuts what doesn't fit, and what changed is said after it.
+                let why = video::one_line(&e.root_cause().to_string(), 120);
+                let failed = format!("Not saved: settings.toml: {why}");
+                self.error(failed.clone());
+                self.save_failed = Some(failed);
+            }
         }
     }
 
@@ -4959,6 +4987,13 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) {
+        self.handle_key(key);
+        // Some settings say nothing after they're saved: what's said later
+        // isn't about them.
+        self.save_failed = None;
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
         }
@@ -7203,6 +7238,12 @@ pub mod tests {
         mpv_says(app, [PlayerEventKind::Restarted]);
     }
 
+    /// What plays does so in a pretend mpv, in its own window, that hasn't
+    /// started it yet.
+    pub fn pretend_mpv(app: &mut App) {
+        app.playing.as_mut().unwrap().player = Player::pretend(app.plays);
+    }
+
     /// The first video's sound playing alone, in a pretend mpv that has
     /// started it, its visualizer's filter in.
     pub fn listening(app: &mut App) {
@@ -7339,6 +7380,71 @@ pub mod tests {
         app.demo = true;
         app.want_title(&app.videos[1].clone());
         assert!(app.titles.take_wanted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_setting_that_wasnt_saved_is_said_with_what_it_changed() {
+        let dir = std::env::temp_dir().join(format!("tuitube-unsaved-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = settings::path(&dir);
+        let mut app = app();
+        app.settings_path = Some(path.clone());
+        std::fs::write(&path, "[mpv_options]\nhistory = false\n").unwrap();
+        app.on_key(key(KeyCode::Char('A')));
+        let status = app.status.as_ref().unwrap();
+        assert!(status.error, "{}", status.text);
+        assert!(status.text.contains("history is under"), "{}", status.text);
+        assert!(status.text.contains(" · Autoplay"), "{}", status.text);
+        // Short enough to read whole: no path.
+        assert!(status.text.starts_with("Not saved: settings.toml: history"));
+        assert!(!status.text.contains("tuitube-unsaved"), "{}", status.text);
+        // With an error too: no SponsorBlock category is one tuitube knows.
+        app.settings.sponsorblock_categories = vec!["sponsr".into()];
+        change_setting(&mut app, HelpMenu::SPONSORBLOCK);
+        let said = app.status.as_ref().unwrap().text.clone();
+        assert!(
+            said.contains("history is under") && said.contains("sponsorblock_categories"),
+            "{said}"
+        );
+        // Not with what's said later, by no key: after a setting that says
+        // nothing of its own (descriptions, in the settings tab)…
+        let text = |app: &App| app.status.as_ref().unwrap().text.clone();
+        app.status = None;
+        app.on_key(key(KeyCode::Char('O')));
+        app.help.as_mut().unwrap().selected = HelpMenu::DESCRIPTIONS;
+        app.on_key(key(KeyCode::Enter));
+        assert!(text(&app).contains("history is under"), "{}", text(&app));
+        app.info("Feeds are back");
+        assert_eq!(text(&app), "Feeds are back");
+        app.on_key(key(KeyCode::Esc));
+        // …nor after the volume, saved on a tick.
+        app.on_key(key(KeyCode::Char('-')));
+        app.save_volume();
+        assert!(text(&app).contains("history is under"), "{}", text(&app));
+        app.info("Feeds are back");
+        assert_eq!(text(&app), "Feeds are back");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Once mpv plays a picture, its window opens even if none came; never
+    /// for sound alone or inside Pepper, which have no window.
+    #[tokio::test]
+    async fn mpvs_window_is_opened_once_and_only_for_a_picture() {
+        let mut app = app();
+        with_feed(&mut app, 1);
+        let video = app.videos[0].clone();
+        for (audio_only, pepper, opened) in [(false, false, 1), (true, false, 0), (false, true, 0)]
+        {
+            app.show_playing(video.clone(), 0.0, 100.0, audio_only);
+            pretend_mpv(&mut app);
+            app.playing.as_mut().unwrap().pepper = pepper.then(|| "tok".into());
+            // As it starts, and after a seek.
+            mpv_started(&mut app);
+            mpv_started(&mut app);
+            let sent = app.playing.as_ref().unwrap().player.sent.lock().unwrap();
+            let count = sent.iter().filter(|c| c[1] == "force-window").count();
+            assert_eq!(count, opened, "sound {audio_only}, Pepper {pepper}");
+        }
     }
 
     #[tokio::test]

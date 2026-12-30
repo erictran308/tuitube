@@ -684,6 +684,13 @@ fn progress_row(app: &App, playing: &Playing, width: usize) -> Line<'static> {
     } else {
         " ".into()
     };
+    // Until it plays, that it's coming, whatever else has to make room:
+    // mpv's window isn't there yet.
+    let at = if playing.buffering() {
+        format!("{at}· Buffering… ")
+    } else {
+        at
+    };
     let length = playing
         .duration
         .map_or(String::new(), |l| format!(" {}", video::duration(l as u32)));
@@ -769,7 +776,7 @@ fn progress_row(app: &App, playing: &Playing, width: usize) -> Line<'static> {
     }
     let chapter = chapters::current(&playing.chapters, playing.position)
         .map(|i| playing.chapters[i].title.as_str())
-        .filter(|title| !title.is_empty());
+        .filter(|title| !title.is_empty() && !playing.buffering());
     let room = MAX_CHAPTER_SHOWN.min(bar.saturating_sub(MIN_BAR));
     let chapter = match chapter {
         Some(title) if room >= 8 => format!("· {} ", fit(title, room - 3)),
@@ -2029,7 +2036,8 @@ mod tests {
     use super::*;
     use crate::app::Prompt;
     use crate::app::tests::{
-        CH, app, listening, mpv_control, mpv_started, sponsor_at, start_loading, with_feed,
+        CH, app, listening, mpv_control, mpv_started, pretend_mpv, sponsor_at, start_loading,
+        with_feed,
     };
     use crate::ids::ChannelId;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -2374,6 +2382,33 @@ mod tests {
         let shown = screen(&mut app, 160, 45);
         assert!(app.watch.is_some());
         assert!(!shown.contains("Loading…"), "{shown}");
+    }
+
+    /// mpv's window opens only once it has the video, so until then the page
+    /// says it's coming; not where mpv can't say it started (Windows).
+    #[tokio::test]
+    async fn the_page_says_mpvs_window_is_coming() {
+        let mut app = app();
+        app.status = None;
+        with_feed(&mut app, 3);
+        app.show_playing(app.videos[0].clone(), 0.0, 100.0, false);
+        pretend_mpv(&mut app);
+        app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        mpv_control(&mut app, true);
+        assert!(screen(&mut app, 160, 45).contains("Buffering…"));
+        mpv_control(&mut app, false);
+        assert!(!screen(&mut app, 160, 45).contains("Buffering…"));
+        // With the page closed, the player bar says it.
+        mpv_control(&mut app, true);
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.watch.is_none());
+        app.playing.as_mut().unwrap().quality = Some("1080p60".into());
+        for width in 40..200 {
+            let shown = screen(&mut app, width, 45);
+            assert!(shown.contains("Buffering…"), "{width} wide: {shown}");
+        }
+        mpv_started(&mut app);
+        assert!(!screen(&mut app, 160, 45).contains("Buffering…"));
     }
 
     /// Where the picture goes says what it waits for (yt-dlp, then the

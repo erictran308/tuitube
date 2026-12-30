@@ -234,6 +234,10 @@ sidebar_width = 26
 # mpv = "/opt/homebrew/bin/mpv"
 # deno = "/opt/homebrew/bin/deno"
 # pepper_play = "/path/to/pepper-play"   # if not where pepper says (PEPPER_PLAY)
+
+# mpv's window, at your own risk (see "How mpv is started"). Keep it last in the file:
+# [mpv_options]
+# autofit-larger = "80%x80%"
 ```
 
 ### Images and icons
@@ -247,6 +251,53 @@ Icons are Nerd Font icons in Ghostty, kitty and WezTerm, which have them built i
 ### Video inside the terminal
 
 In [Pepper](https://github.com/erictran308/pepper), a Ghostty build that shows video inside the terminal straight from the graphics chip, tuitube plays the picture in the terminal: on the video's page, and while you browse, in a box at the bottom right of the videos (`P` hides it). A Pepper with holes in its video box (`PEPPER_FEATURES=holes`) plays it on around a popup; an older one hides it while the popup is open. It plays through Pepper's own player, `pepper-play`, which comes inside Pepper and needs Homebrew's mpv (`brew install mpv`): Pepper tells every shell where it is (`PEPPER_PLAY`). Anywhere else (another terminal, tmux, GNU screen, zellij, sound alone) mpv plays in its window as always, and `inline_video = false` keeps it there in Pepper too. `tuitube --check` says which.
+
+### How mpv is started
+
+tuitube starts mpv with options of its own and reads no `mpv.conf`, script or `input.conf` of yours. mpv's own keys work in its window.
+
+| Option | Why |
+| --- | --- |
+| `--no-config`, `--load-scripts=no` | Needed for security: nothing but tuitube decides what mpv runs |
+| `--ytdl=no` | Needed: tuitube has already looked the video up, so mpv never starts yt-dlp itself |
+| `--tls-verify=yes` | Needed for security: mpv's own default accepts any certificate |
+| `--terminal=no` | Needed: the terminal is tuitube's |
+| `--idle=once`, `--input-ipc-client=fd://3` | Needed (macOS and Linux): how tuitube tells mpv what to play and follows it, over a private channel |
+| `--keep-open=no` | Needed: mpv ends with the video, so the next one can play |
+| `--save-position-on-quit=no`, `--resume-playback=no` | Needed: tuitube remembers where you stopped itself |
+| `--force-window=no` | A choice: the window opens once the video's size is known, not before. On Windows a picture's opens at once (`immediate`), since tuitube can't follow mpv there |
+| `--hwdec=auto-safe` | A choice: the graphics chip decodes the video where that's reliable |
+| `--audio-format=float` | macOS: volume changes are heard at once |
+| `--input-media-keys=no` | macOS, with `now_playing = false` |
+| `--no-video`, `--demuxer-max-bytes`, `--demuxer-max-back-bytes` | Sound alone: no window, and less memory |
+
+The rest (the title, volume, start, subtitles, retries and the video itself) goes over that channel; on Windows, which has no such channel yet, as options.
+
+#### Your own mpv options
+
+These options of mpv's can be set in `settings.toml`, under `[mpv_options]`, for videos that play in mpv's window (not in Pepper, nor sound alone). They have mpv's names, and [mpv's manual](https://mpv.io/manual/stable/#options) says what each does:
+
+```toml
+[mpv_options]               # last in the file: tuitube's own settings go above it
+geometry = "50%x50%+20+20"  # the window's size and place (Wayland lets no program choose its place)
+autofit = "70%"             # the window's size, keeping the video's shape
+autofit-larger = "90%x90%"  # its largest size
+autofit-smaller = "640x360" # its smallest
+fullscreen = false
+window-maximized = false
+ontop = false               # over the other windows
+border = true
+keepaspect-window = true
+osd-level = 1               # what mpv writes over the video, 0 (nothing) to 3
+sub-scale = 1.0             # the subtitles' size, 0 to 10
+hwdec = "auto-safe"         # how the video is decoded, see below
+```
+
+`hwdec` takes `no`, `auto`, `auto-safe`, `auto-copy`, `auto-copy-safe`, `videotoolbox`, `videotoolbox-copy`, `vaapi`, `vaapi-copy`, `nvdec`, `nvdec-copy`, `vulkan`, `d3d11va` or `d3d11va-copy`.
+
+> **At your own risk.** tuitube is made and tested with its own options, not with yours. What you set here is your responsibility: it can make the window behave oddly, or videos stutter or not play at all, depending on your mpv, system and graphics driver. If something goes wrong, take your `[mpv_options]` out and try again before reporting it.
+
+Any other option, or a value that doesn't fit, is ignored, and tuitube says so when it starts and in `tuitube --check`. One of tuitube's own settings under `[mpv_options]`, or any other `[header]` (`history = false` added at the end of the file), would do nothing there, so tuitube doesn't start until you move it above that line. mpv's scripts, config files, network and security options can't be set: tuitube's promises [below](#privacy-and-security) depend on them.
 
 ## Privacy and security
 

@@ -27,6 +27,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use crate::chapters::Chapter;
+use crate::mpv_options;
 use crate::tools::{self, Tools};
 use crate::visualizer::{self, Levels};
 use crate::ytdlp::Streams;
@@ -124,6 +125,9 @@ pub struct Player {
     control: Option<tokio::sync::mpsc::UnboundedSender<Control>>,
     /// Tells the task that owns mpv's process to end it.
     stop: Option<oneshot::Sender<()>>,
+    /// What mpv was sent through `send`, for tests, on every system.
+    #[cfg(test)]
+    pub sent: std::sync::Mutex<Vec<serde_json::Value>>,
 }
 
 pub struct Start<'a> {
@@ -152,6 +156,9 @@ pub struct Start<'a> {
     pub artist: Option<&'a str>,
     /// In the system's Now Playing, with the media keys (`now_playing`).
     pub now_playing: bool,
+    /// Your own options for mpv's window (`[mpv_options]`): not for sound
+    /// alone or pepper-play, which have none.
+    pub options: &'a [mpv_options::Set],
     /// The picture plays inside Pepper, through pepper-play (`mpv`).
     pub pepper: Option<Pepper<'a>>,
 }
@@ -236,6 +243,8 @@ impl Player {
             #[cfg(unix)]
             control: Some(control),
             stop: Some(stop_tx),
+            #[cfg(test)]
+            sent: Default::default(),
         })
     }
 
@@ -250,6 +259,8 @@ impl Player {
             #[cfg(unix)]
             control: None,
             stop: None,
+            #[cfg(test)]
+            sent: Default::default(),
         }
     }
 
@@ -282,6 +293,8 @@ impl Player {
     }
 
     fn send(&self, command: serde_json::Value) {
+        #[cfg(test)]
+        self.sent.lock().unwrap().push(command.clone());
         #[cfg(unix)]
         self.control(Control::Line(line(command)));
         #[cfg(not(unix))]
@@ -345,6 +358,14 @@ impl Player {
 
     pub fn set_muted(&self, muted: bool) {
         self.send(serde_json::json!(["set_property", "mute", muted]));
+    }
+
+    /// Has mpv open its window even with no picture to show: YouTube refused
+    /// the picture's address and the sound plays alone, so there's still a
+    /// window to see that in, and to close. Sent once it plays: a window
+    /// opened with its picture stays as it is (measured on Wayland).
+    pub fn open_window(&self) {
+        self.send(serde_json::json!(["set_property", "force-window", "yes"]));
     }
 
     /// Plays the video again from its start each time it ends (repeat
@@ -495,6 +516,22 @@ fn allocator_env(start: &Start) -> Option<(&'static str, &'static str)> {
     (start.audio_only && cfg!(target_os = "macos")).then_some(("MallocLargeCache", "0"))
 }
 
+/// When mpv opens its window: not before the video's size is known. Made at
+/// once (`immediate`), it opens at mpv's own 960 wide, then jumps to the
+/// video's size, which in a tiling compositor (niri) undoes the place and
+/// size its rules gave it and can run off the screen. Until it opens, the
+/// player bar and the video's page say "Buffering…"; once it plays,
+/// [`Player::open_window`]. With no socket (Windows), tuitube can't tell when
+/// it plays, nor open it then: made at once, the window itself says the video
+/// is coming.
+fn force_window(socket: bool, audio_only: bool) -> &'static str {
+    if socket || audio_only {
+        "--force-window=no"
+    } else {
+        "--force-window=immediate"
+    }
+}
+
 /// mpv's arguments. Nothing about the video is in them on Unix; on Windows
 /// the title, user agent and start go in options, the sound's URL in
 /// `--audio-file=` and the picture's after `--`.
@@ -524,16 +561,14 @@ fn args(start: &Start) -> Vec<String> {
     if NOW_PLAYING && !start.now_playing {
         args.push("--input-media-keys=no".into());
     }
+    args.push(force_window(cfg!(unix), start.audio_only).into());
     if start.audio_only {
         args.push("--no-video".into());
-        args.push("--force-window=no".into());
         // mpv reads ahead until 150 MiB, and keeps 50 MiB behind: hours of
         // sound alone, held in memory. A quarter of an hour ahead and some
         // minutes behind are plenty.
         args.push(format!("--demuxer-max-bytes={SOUND_AHEAD}"));
         args.push(format!("--demuxer-max-back-bytes={SOUND_BEHIND}"));
-    } else {
-        args.push("--force-window=immediate".into());
     }
     if cfg!(unix) {
         // Idle until the file comes over the socket, then quit after it.
@@ -607,6 +642,12 @@ fn settings(start: &Start) -> Vec<(&'static str, String)> {
     // From its start again at its end, with no end-file in between.
     if start.looped {
         settings.push(("loop-file", "inf".into()));
+    }
+    // Yours last, so they win over tuitube's (`hwdec`). Set over the socket,
+    // one this mpv doesn't know is an error it goes on after; as an argument
+    // (Windows) mpv wouldn't start.
+    if !start.audio_only && start.pepper.is_none() {
+        settings.extend(start.options.iter().cloned());
     }
     settings
 }
@@ -927,8 +968,40 @@ mod tests {
             looped: false,
             artist: None,
             now_playing: true,
+            options: &[],
             pepper: None,
         }
+    }
+
+    #[test]
+    fn mpvs_window_waits_for_the_videos_size() {
+        assert_eq!(force_window(true, false), "--force-window=no");
+        // With no socket, nothing could open it later or say it's coming.
+        assert_eq!(force_window(false, false), "--force-window=immediate");
+        assert_eq!(force_window(false, true), "--force-window=no");
+        assert_eq!(force_window(true, true), "--force-window=no");
+    }
+
+    #[test]
+    fn your_mpv_options_are_set_for_its_window_only() {
+        let (tools, streams) = (Tools::default(), streams());
+        let options = [("autofit", "50%".to_string()), ("hwdec", "no".to_string())];
+        let port = std::ffi::OsString::from("io.github.erictran308.pepper.1");
+        let mut start = start(&tools, &streams, "A video");
+        start.options = &options;
+        assert!(settings(&start).ends_with(&options));
+        // Before the video loads, so its window opens as you want it.
+        let commands = commands(&start);
+        let at = |needle: &str| commands.iter().position(|c| c.contains(needle)).unwrap();
+        assert!(at("autofit") < at("loadfile"));
+        start.audio_only = true;
+        assert!(!settings(&start).iter().any(|(name, _)| *name == "autofit"));
+        start.audio_only = false;
+        start.pepper = Some(Pepper {
+            port: &port,
+            token: "abc123",
+        });
+        assert!(!settings(&start).iter().any(|(name, _)| *name == "autofit"));
     }
 
     #[cfg(unix)]
@@ -961,6 +1034,8 @@ mod tests {
             "--ytdl=no",
             "--tls-verify=yes",
             "--idle=once",
+            // The window opens once, at the video's size.
+            "--force-window=no",
         ] {
             assert!(args.contains(&flag.to_string()), "{flag}");
         }
@@ -1413,6 +1488,7 @@ mod live {
             artist: None,
             // Not in Now Playing: a test doesn't take over the notch.
             now_playing: false,
+            options: &[],
             pepper: None,
         };
         let mut player = Player::start(7, start, tx).unwrap();
@@ -1490,6 +1566,7 @@ mod live {
             looped: false,
             artist: None,
             now_playing: false,
+            options: &[],
             pepper: None,
         };
         let mut player = Player::start(9, start, tx).unwrap();
@@ -1552,6 +1629,7 @@ mod live {
             looped: false,
             artist: None,
             now_playing: false,
+            options: &[],
             pepper: None,
         };
         let mut player = Player::start(6, start, tx).unwrap();
@@ -1638,6 +1716,7 @@ mod live {
             looped: false,
             artist: Some("a channel; with, %3% Kênh"),
             now_playing: false,
+            options: &[],
             pepper: None,
         };
         let _player = Player::start(9, start, tx).unwrap();
@@ -1698,6 +1777,7 @@ mod live {
             looped: false,
             artist: None,
             now_playing: false,
+            options: &[],
             pepper: None,
         };
         let _player = Player::start(8, start, tx).unwrap();
